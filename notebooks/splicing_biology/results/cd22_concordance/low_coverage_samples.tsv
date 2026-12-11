@@ -1,0 +1,5 @@
+Run	cohort	patient	concordance_group	compartment	n_events_quantified	low_coverage
+SRR1791097	B-ALL	PARMXF	relapse_paired	BM	5	TRUE
+SRR1791117	B-ALL	PAPHEK	diagnosis_primary	PB	56	TRUE
+SRR5912863	B-ALL	PARBVI	diagnosis_replicate	BM	59	TRUE
+SRR1791023	B-ALL	PANZPJ	relapse_paired	BM	92	TRUE

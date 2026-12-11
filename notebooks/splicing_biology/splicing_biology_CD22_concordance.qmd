@@ -1,7 +1,10 @@
 ---
 title: "splicing_biological_findings_replication"
 author: "Geoff Lyle"
-format: html
+date: "`r Sys.Date()`"
+format: 
+  gfm:
+    df-print: kable
 editor: visual
 ---
 

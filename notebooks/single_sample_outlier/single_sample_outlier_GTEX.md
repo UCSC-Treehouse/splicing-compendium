@@ -1,6 +1,6 @@
 # Single-sample splicing outlier analysis
 
-2026-12-17
+2026-12-18
 
 ``` r
 library(tidyverse)
@@ -17,9 +17,15 @@ min_iqr <- 0                                                # drop events whose 
 min_excess <- 0                                             # min distance past the fence, in PSI points
 direction <- "both"                                         # "above", "below" or "both"
 top_n_plot <- 20                                            # events shown in the detail figure
-out_prefix <- "outlier"                                     # prefix for the written .tsv files
+out_prefix <- "outlier_GTEX"                                     # prefix for the written .tsv files
+results_dir <- "results"                                    # folder for written .tsv files
 
 stopifnot(direction %in% c("above", "below", "both"))
+
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+out_file <- function(suffix) {
+  file.path(results_dir, str_glue("{out_prefix}_{sample_id}_{suffix}"))
+}
 ```
 
 ## Inputs
@@ -119,26 +125,48 @@ event_stats <- background_long |>
     zero_iqr = iqr <= 0
   )
 
+# One row per event, so the rows are mutually exclusive and sum to the number of
+# events in the matrix. PSI is bounded at 0 and 1, so a fence outside that range
+# can never be crossed, and an event with an IQR of 0.25 or more has both fences
+# outside it and can never be called in either direction.
+status_levels <- c(
+  "tested: above or below",
+  "tested: above only (low fence <= 0)",
+  "tested: below only (high fence >= 1)",
+  "tested: no call possible (both fences outside 0-1)",
+  str_glue("not tested: background n < {min_cohort_n}"),
+  "not tested: no background data"
+)
+
 event_stats |>
-  filter(n_background >= min_cohort_n) |>
+  mutate(
+    status = case_when(
+      is.na(iqr) ~ status_levels[6],
+      n_background < min_cohort_n ~ as.character(status_levels[5]),
+      fence_unreachable_high & fence_unreachable_low ~ status_levels[4],
+      fence_unreachable_high ~ status_levels[3],
+      fence_unreachable_low ~ status_levels[2],
+      TRUE ~ status_levels[1]
+    ) |> factor(levels = status_levels)
+  ) |>
+  group_by(status, .drop = FALSE) |>
   summarise(
     events = n(),
-    `events tested (n >= min_cohort_n)` = sum(n_background >= min_cohort_n),
-    `zero IQR` = sum(zero_iqr, na.rm = TRUE),
-    `high fence >= 1` = sum(fence_unreachable_high, na.rm = TRUE),
-    `low fence <= 0` = sum(fence_unreachable_low, na.rm = TRUE),
+    `of which zero IQR` = sum(zero_iqr, na.rm = TRUE),
+    .groups = "drop"
   ) |>
-  pivot_longer(everything(), names_to = "summary", values_to = "n") |>
-  knitr::kable(col.names = c("", "n"))
+  mutate(percent = round(100 * events / sum(events), 1)) |>
+  knitr::kable(col.names = c("", "events", "of which zero IQR", "% of all events"))
 ```
 
-|                                    |    n |
-|:-----------------------------------|-----:|
-| events                             | 3876 |
-| events tested (n \>= min_cohort_n) | 3876 |
-| zero IQR                           | 2242 |
-| high fence \>= 1                   | 2957 |
-| low fence \<= 0                    |  745 |
+|  | events | of which zero IQR | % of all events |
+|:---|---:|---:|---:|
+| tested: above or below | 181 | 0 | 2.5 |
+| tested: above only (low fence \<= 0) | 738 | 331 | 10.3 |
+| tested: below only (high fence \>= 1) | 2950 | 1911 | 41.4 |
+| tested: no call possible (both fences outside 0-1) | 7 | 0 | 0.1 |
+| not tested: background n \< 20 | 850 | 567 | 11.9 |
+| not tested: no background data | 2407 | 0 | 33.7 |
 
 > [!NOTE]
 >
@@ -260,8 +288,8 @@ outlier_table <- outliers |>
     n_background
   )
 
-write_tsv(outlier_table, str_glue("{out_prefix}_{sample_id}_outlier_events.tsv"))
-write_tsv(results, str_glue("{out_prefix}_{sample_id}_all_events.tsv"))
+write_tsv(outlier_table, out_file("outlier_events.tsv"))
+write_tsv(results, out_file("all_events.tsv"))
 
 outlier_table
 ```
@@ -1014,7 +1042,7 @@ gene_summary <- outliers |>
   relocate(n_events_tested, .after = gene) |>
   arrange(desc(n_outlier_events), desc(max_excess))
 
-write_tsv(gene_summary, str_glue("{out_prefix}_{sample_id}_gene_summary.tsv"))
+write_tsv(gene_summary, out_file("gene_summary.tsv"))
 
 gene_summary
 ```
@@ -1169,9 +1197,9 @@ Figure 2
 
 ``` r
 tibble(file = c(
-  str_glue("{out_prefix}_{sample_id}_outlier_events.tsv"),
-  str_glue("{out_prefix}_{sample_id}_gene_summary.tsv"),
-  str_glue("{out_prefix}_{sample_id}_all_events.tsv")
+  out_file("outlier_events.tsv"),
+  out_file("gene_summary.tsv"),
+  out_file("all_events.tsv")
 ), contents = c(
   "events outside the Tukey fences, with fences and distances",
   "one row per gene, counting outlier events",
@@ -1182,9 +1210,9 @@ tibble(file = c(
 
 | file | contents |
 |:---|:---|
-| outlier_SRR1790984_outlier_events.tsv | events outside the Tukey fences, with fences and distances |
-| outlier_SRR1790984_gene_summary.tsv | one row per gene, counting outlier events |
-| outlier_SRR1790984_all_events.tsv | every tested event with its background statistics and sample PSI |
+| results/outlier_GTEX_SRR1790984_outlier_events.tsv | events outside the Tukey fences, with fences and distances |
+| results/outlier_GTEX_SRR1790984_gene_summary.tsv | one row per gene, counting outlier events |
+| results/outlier_GTEX_SRR1790984_all_events.tsv | every tested event with its background statistics and sample PSI |
 
 ## Session info
 

@@ -25,7 +25,7 @@ min_iqr <- 0                                                # drop events whose 
 min_excess <- 0                                             # min distance past the fence, in PSI points
 direction <- "both"                                         # "above", "below" or "both"
 top_n_plot <- 20                                            # events shown in the detail figure
-out_prefix <- "outlier"                                     # prefix for the written .tsv files
+out_prefix <- "outlier_GTEX"                                     # prefix for the written .tsv files
 results_dir <- "results"                                    # folder for written .tsv files
 
 stopifnot(direction %in% c("above", "below", "both"))

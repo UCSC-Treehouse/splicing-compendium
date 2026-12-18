@@ -1,6 +1,6 @@
 # Single-sample splicing outlier analysis
 
-2026-12-17
+2026-12-18
 
 ``` r
 library(tidyverse)
@@ -28,52 +28,48 @@ out_file <- function(suffix) {
 }
 ```
 
+## Inputs
 
-    ## Inputs
+``` r
+psi_wide <- read_tsv(psi_file, show_col_types = FALSE)
 
-    ::: {.cell}
+annot_cols <- intersect(c("event_type", "label", "gene_name", "gene_id", "pos_id"),
+                        names(psi_wide))
+sample_cols <- setdiff(names(psi_wide), annot_cols)
 
-    ```{.r .cell-code}
-    psi_wide <- read_tsv(psi_file, show_col_types = FALSE)
+cohort_runs <- read_lines(cohort_file) |>
+  str_trim() |>
+  discard(\(x) x == "" || str_starts(x, "#")) |>
+  unique()
 
-    annot_cols <- intersect(c("event_type", "label", "gene_name", "gene_id", "pos_id"),
-                            names(psi_wide))
-    sample_cols <- setdiff(names(psi_wide), annot_cols)
+# the test sample must never sit in its own background
+cohort_in_matrix <- intersect(cohort_runs, sample_cols)
+background_runs <- setdiff(cohort_in_matrix, sample_id)
+sample_in_cohort <- sample_id %in% cohort_in_matrix
 
-    cohort_runs <- read_lines(cohort_file) |>
-      str_trim() |>
-      discard(\(x) x == "" || str_starts(x, "#")) |>
-      unique()
+if (!sample_id %in% sample_cols) {
+  stop("Sample '", sample_id, "' is not a column in ", psi_file)
+}
+if (length(background_runs) < min_cohort_n) {
+  stop("Only ", length(background_runs), " background samples found; ",
+       "min_cohort_n is ", min_cohort_n)
+}
 
-    # the test sample must never sit in its own background
-    cohort_in_matrix <- intersect(cohort_runs, sample_cols)
-    background_runs <- setdiff(cohort_in_matrix, sample_id)
-    sample_in_cohort <- sample_id %in% cohort_in_matrix
-
-    if (!sample_id %in% sample_cols) {
-      stop("Sample '", sample_id, "' is not a column in ", psi_file)
-    }
-    if (length(background_runs) < min_cohort_n) {
-      stop("Only ", length(background_runs), " background samples found; ",
-           "min_cohort_n is ", min_cohort_n)
-    }
-
-    tibble(
-      item = c("PSI matrix", "Events", "Genes", "Sample of interest",
-               "Cohort IDs listed", "Cohort IDs found in matrix",
-               "Background samples used", "Sample was in cohort list"),
-      value = c(psi_file,
-                format(nrow(psi_wide), big.mark = ","),
-                format(n_distinct(psi_wide$gene_name), big.mark = ","),
-                sample_id,
-                length(cohort_runs),
-                length(cohort_in_matrix),
-                length(background_runs),
-                if (sample_in_cohort) "yes - excluded from background" else "no")
-    ) |>
-      knitr::kable(col.names = c("", ""))
-
-<div class="cell-output-display">
+tibble(
+  item = c("PSI matrix", "Events", "Genes", "Sample of interest",
+           "Cohort IDs listed", "Cohort IDs found in matrix",
+           "Background samples used", "Sample was in cohort list"),
+  value = c(psi_file,
+            format(nrow(psi_wide), big.mark = ","),
+            format(n_distinct(psi_wide$gene_name), big.mark = ","),
+            sample_id,
+            length(cohort_runs),
+            length(cohort_in_matrix),
+            length(background_runs),
+            if (sample_in_cohort) "yes - excluded from background" else "no")
+) |>
+  knitr::kable(col.names = c("", ""))
+```
 
 |  |  |
 |:---|:---|
@@ -85,10 +81,6 @@ out_file <- function(suffix) {
 | Cohort IDs found in matrix | 261 |
 | Background samples used | 260 |
 | Sample was in cohort list | yes - excluded from background |
-
-</div>
-
-:::
 
 ``` r
 missing_cohort <- setdiff(cohort_runs, sample_cols)
@@ -133,26 +125,48 @@ event_stats <- background_long |>
     zero_iqr = iqr <= 0
   )
 
+# One row per event, so the rows are mutually exclusive and sum to the number of
+# events in the matrix. PSI is bounded at 0 and 1, so a fence outside that range
+# can never be crossed, and an event with an IQR of 0.25 or more has both fences
+# outside it and can never be called in either direction.
+status_levels <- c(
+  "tested: above or below",
+  "tested: above only (low fence <= 0)",
+  "tested: below only (high fence >= 1)",
+  "tested: no call possible (both fences outside 0-1)",
+  str_glue("not tested: background n < {min_cohort_n}"),
+  "not tested: no background data"
+)
+
 event_stats |>
-  filter(n_background >= min_cohort_n) |>
+  mutate(
+    status = case_when(
+      is.na(iqr) ~ status_levels[6],
+      n_background < min_cohort_n ~ as.character(status_levels[5]),
+      fence_unreachable_high & fence_unreachable_low ~ status_levels[4],
+      fence_unreachable_high ~ status_levels[3],
+      fence_unreachable_low ~ status_levels[2],
+      TRUE ~ status_levels[1]
+    ) |> factor(levels = status_levels)
+  ) |>
+  group_by(status, .drop = FALSE) |>
   summarise(
     events = n(),
-    `events tested (n >= min_cohort_n)` = sum(n_background >= min_cohort_n),
-    `zero IQR` = sum(zero_iqr, na.rm = TRUE),
-    `high fence >= 1` = sum(fence_unreachable_high, na.rm = TRUE),
-    `low fence <= 0` = sum(fence_unreachable_low, na.rm = TRUE),
+    `of which zero IQR` = sum(zero_iqr, na.rm = TRUE),
+    .groups = "drop"
   ) |>
-  pivot_longer(everything(), names_to = "summary", values_to = "n") |>
-  knitr::kable(col.names = c("", "n"))
+  mutate(percent = round(100 * events / sum(events), 1)) |>
+  knitr::kable(col.names = c("", "events", "of which zero IQR", "% of all events"))
 ```
 
-|                                    |    n |
-|:-----------------------------------|-----:|
-| events                             | 4330 |
-| events tested (n \>= min_cohort_n) | 4330 |
-| zero IQR                           | 2141 |
-| high fence \>= 1                   | 3377 |
-| low fence \<= 0                    | 1025 |
+|  | events | of which zero IQR | % of all events |
+|:---|---:|---:|---:|
+| tested: above or below | 36 | 0 | 0.5 |
+| tested: above only (low fence \<= 0) | 917 | 284 | 12.9 |
+| tested: below only (high fence \>= 1) | 3269 | 1857 | 45.8 |
+| tested: no call possible (both fences outside 0-1) | 108 | 0 | 1.5 |
+| not tested: background n \< 20 | 1309 | 805 | 18.4 |
+| not tested: no background data | 1494 | 0 | 20.9 |
 
 > [!NOTE]
 >

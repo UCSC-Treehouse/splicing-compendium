@@ -1,0 +1,375 @@
+---
+title: "Single-sample splicing outlier analysis"
+subtitle: "Tukey (1.5 x IQR) outlier detection against a background cohort"
+date: today
+format: 
+  gfm:
+    df-print: kable
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(tidyverse)
+
+knitr::opts_chunk$set(echo = TRUE)
+theme_set(theme_bw(base_size = 11))
+
+psi_file <- "~/splicing-compendium/v1_splice_compendium_zenodo/BALL_LCL_gene_panel_psi.tsv"                   # PSI matrix from extract_psi_columns.sh
+sample_id <- "SRR1790984"                                   # the single sample to test
+cohort_file <- "~/splicing-compendium/v1_splice_compendium_zenodo/B-ALL_CD22_concordance_runs.txt"            # background cohort: one SRR Run ID per line
+tukey_k <- 1.5                                              # Tukey multiplier (1.5 = standard, 3 = far out)
+min_cohort_n <- 20                                          # min background samples with a PSI value per event
+min_iqr <- 0.01                                                # drop events whose background IQR is below this
+min_excess <- 0                                             # min distance past the fence, in PSI points
+direction <- "both"                                         # "above", "below" or "both"
+top_n_plot <- 20                                            # events shown in the detail figure
+out_prefix <- "outlier"                                     # prefix for the written .tsv files
+results_dir <- "results"                                    # folder for written .tsv files
+
+stopifnot(direction %in% c("above", "below", "both"))
+
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+out_file <- function(suffix) {
+  file.path(results_dir, str_glue("{out_prefix}_{sample_id}_{suffix}"))
+}
+```
+
+## Inputs
+
+```{r read-data}
+psi_wide <- read_tsv(psi_file, show_col_types = FALSE)
+
+annot_cols <- intersect(c("event_type", "label", "gene_name", "gene_id", "pos_id"),
+                        names(psi_wide))
+sample_cols <- setdiff(names(psi_wide), annot_cols)
+
+cohort_runs <- read_lines(cohort_file) |>
+  str_trim() |>
+  discard(\(x) x == "" || str_starts(x, "#")) |>
+  unique()
+
+# the test sample must never sit in its own background
+cohort_in_matrix <- intersect(cohort_runs, sample_cols)
+background_runs <- setdiff(cohort_in_matrix, sample_id)
+sample_in_cohort <- sample_id %in% cohort_in_matrix
+
+if (!sample_id %in% sample_cols) {
+  stop("Sample '", sample_id, "' is not a column in ", psi_file)
+}
+if (length(background_runs) < min_cohort_n) {
+  stop("Only ", length(background_runs), " background samples found; ",
+       "min_cohort_n is ", min_cohort_n)
+}
+
+tibble(
+  item = c("PSI matrix", "Events", "Genes", "Sample of interest",
+           "Cohort IDs listed", "Cohort IDs found in matrix",
+           "Background samples used", "Sample was in cohort list"),
+  value = c(psi_file,
+            format(nrow(psi_wide), big.mark = ","),
+            format(n_distinct(psi_wide$gene_name), big.mark = ","),
+            sample_id,
+            length(cohort_runs),
+            length(cohort_in_matrix),
+            length(background_runs),
+            if (sample_in_cohort) "yes - excluded from background" else "no")
+) |>
+  knitr::kable(col.names = c("", ""))
+```
+
+```{r missing-cohort}
+missing_cohort <- setdiff(cohort_runs, sample_cols)
+if (length(missing_cohort) > 0) {
+  cat("Cohort IDs not present in the PSI matrix (", length(missing_cohort), "):\n",
+      str_c(missing_cohort, collapse = ", "), "\n", sep = "")
+}
+```
+
+## Background distribution and Tukey fences
+
+For every event the background quartiles are taken across the cohort samples that
+have a PSI value (Shiba returns `NA` below 10 supporting reads), and the fences are
+
+$$\text{low} = Q_1 - k \cdot IQR, \qquad \text{high} = Q_3 + k \cdot IQR$$
+
+with $k$ = `r tukey_k`. PSI is bounded at 0 and 1, so a fence outside that range
+can never be crossed; those events are flagged rather than dropped.
+
+```{r background-stats}
+background_long <- psi_wide |>
+  select(all_of(annot_cols), all_of(background_runs)) |>
+  pivot_longer(all_of(background_runs), names_to = "Run", values_to = "PSI")
+
+event_stats <- background_long |>
+  group_by(across(all_of(annot_cols))) |>
+  summarise(
+    n_background = sum(!is.na(PSI)),
+    q1 = quantile(PSI, 0.25, na.rm = TRUE),
+    median_psi = median(PSI, na.rm = TRUE),
+    q3 = quantile(PSI, 0.75, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(
+    iqr = q3 - q1,
+    tukey_low = q1 - tukey_k * iqr,
+    tukey_high = q3 + tukey_k * iqr,
+    # an event whose fence falls outside [0, 1] can never produce an outlier
+    fence_unreachable_high = tukey_high >= 1,
+    fence_unreachable_low = tukey_low <= 0,
+    zero_iqr = iqr <= 0
+  )
+
+# One row per event, so the rows are mutually exclusive and sum to the number of
+# events in the matrix. PSI is bounded at 0 and 1, so a fence outside that range
+# can never be crossed, and an event with an IQR of 0.25 or more has both fences
+# outside it and can never be called in either direction.
+status_levels <- c(
+  "tested: above or below",
+  "tested: above only (low fence <= 0)",
+  "tested: below only (high fence >= 1)",
+  "tested: no call possible (both fences outside 0-1)",
+  str_glue("not tested: background n < {min_cohort_n}"),
+  "not tested: no background data"
+)
+
+event_stats |>
+  mutate(
+    status = case_when(
+      is.na(iqr) ~ status_levels[6],
+      n_background < min_cohort_n ~ as.character(status_levels[5]),
+      fence_unreachable_high & fence_unreachable_low ~ status_levels[4],
+      fence_unreachable_high ~ status_levels[3],
+      fence_unreachable_low ~ status_levels[2],
+      TRUE ~ status_levels[1]
+    ) |> factor(levels = status_levels)
+  ) |>
+  group_by(status, .drop = FALSE) |>
+  summarise(
+    events = n(),
+    `of which zero IQR` = sum(zero_iqr, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  mutate(percent = round(100 * events / sum(events), 1)) |>
+  knitr::kable(col.names = c("", "events", "of which zero IQR", "% of all events"))
+```
+
+::: {.callout-note}
+Events with a background IQR of zero give fences equal to Q1 and Q3, so any
+nonzero difference is called an outlier. Raise `min_iqr` to exclude them.
+:::
+
+## Outlier calls for `r sample_id`
+
+::: {.callout-important}
+PSI is the *inclusion* fraction, so an `above` outlier means the sample includes
+the exon(s) **more** than the cohort, and a `below` outlier means it skips them
+more. Set `direction: "below"` to hunt for excess skipping, which is what
+"aberrant splicing" usually refers to. Note also that most events sit close to
+PSI = 1 in every sample, which pushes the high fence past 1 and makes an `above`
+call impossible for them; the count is reported in the previous section.
+:::
+
+Distance past the fence is reported as `excess_psi_points`, the difference in
+PSI points, which is the honest scale for a bounded proportion.
+
+Events that are NA in the sample are dropped from the analysis.  The total
+number of outlier_direction events will likely be lower than the events tested 
+number.
+
+```{r outlier-calls}
+sample_psi <- psi_wide |>
+  select(all_of(annot_cols), PSI_sample = all_of(sample_id))
+
+# how many events survive each filter, in order
+event_stats |>
+  left_join(sample_psi, by = annot_cols) |>
+  mutate(
+    keep_n = n_background >= min_cohort_n,
+    keep_iqr = keep_n & iqr >= min_iqr,
+    keep_psi = keep_iqr & !is.na(PSI_sample)
+  ) |>
+  summarise(
+    `all events in matrix` = n(),
+    `background n >= min_cohort_n` = sum(keep_n, na.rm = TRUE),
+    `  and background IQR >= min_iqr` = sum(keep_iqr, na.rm = TRUE),
+    `  and sample has a PSI value` = sum(keep_psi, na.rm = TRUE)
+  ) |>
+  pivot_longer(everything(), names_to = "filter step", values_to = "events") |>
+  knitr::kable()
+
+results <- event_stats |>
+  left_join(sample_psi, by = annot_cols) |>
+  filter(n_background >= min_cohort_n, iqr >= min_iqr, !is.na(PSI_sample)) |>
+  mutate(
+    outlier_direction = case_when(
+      PSI_sample > tukey_high ~ "above",
+      PSI_sample < tukey_low ~ "below",
+      TRUE ~ "within"
+    ),
+    fence_crossed = case_when(
+      outlier_direction == "above" ~ tukey_high,
+      outlier_direction == "below" ~ tukey_low,
+      TRUE ~ NA_real_
+    ),
+    excess_psi_points = case_when(
+      outlier_direction == "above" ~ PSI_sample - tukey_high,
+      outlier_direction == "below" ~ tukey_low - PSI_sample,
+      TRUE ~ NA_real_
+    ),
+    # median-centred, IQR-scaled: how many IQRs from the cohort centre
+    robust_score = if_else(iqr > 0, (PSI_sample - median_psi) / iqr, NA_real_)
+  )
+
+wanted <- if (direction == "both") c("above", "below") else direction
+
+outliers <- results |>
+  filter(outlier_direction %in% wanted, excess_psi_points >= min_excess) |>
+  arrange(factor(outlier_direction, levels = c("above", "below")),
+          desc(excess_psi_points))
+
+results |>
+  count(outlier_direction, name = "events") |>
+  mutate(percent = round(100 * events / sum(events), 1)) |>
+  knitr::kable()
+```
+
+### Outlier table
+
+```{r outlier-table}
+outlier_table <- outliers |>
+  transmute(
+    gene = gene_name,
+    event_type,
+    label,
+    pos_id,
+    direction = outlier_direction,
+    psi_sample = round(PSI_sample, 4),
+    tukey_low = round(tukey_low, 4),
+    tukey_high = round(tukey_high, 4),
+    excess_psi_points = round(excess_psi_points, 4),
+    robust_score = round(robust_score, 2),
+    cohort_q1 = round(q1, 4),
+    cohort_median = round(median_psi, 4),
+    cohort_q3 = round(q3, 4),
+    cohort_iqr = round(iqr, 4),
+    n_background
+  )
+
+write_tsv(outlier_table, out_file("outlier_events.tsv"))
+write_tsv(results, out_file("all_events.tsv"))
+
+outlier_table
+```
+
+### Genes with the most outlier events
+
+```{r gene-summary}
+gene_summary <- outliers |>
+  group_by(gene = gene_name) |>
+  summarise(
+    n_outlier_events = n(),
+    n_above = sum(outlier_direction == "above"),
+    n_below = sum(outlier_direction == "below"),
+    max_excess = round(max(excess_psi_points), 4),
+    top_event = pos_id[which.max(excess_psi_points)],
+    .groups = "drop"
+  ) |>
+  left_join(
+    results |> count(gene = gene_name, name = "n_events_tested"),
+    by = "gene"
+  ) |>
+  relocate(n_events_tested, .after = gene) |>
+  arrange(desc(n_outlier_events), desc(max_excess))
+
+write_tsv(gene_summary, out_file("gene_summary.tsv"))
+
+gene_summary
+```
+
+## Figures
+
+### Where the sample sits in the cohort
+
+```{r fig-overview, fig.height=5}
+results |>
+  ggplot(aes(x = median_psi, y = PSI_sample, color = outlier_direction)) +
+  geom_abline(slope = 1, intercept = 0, color = "grey50") +
+  geom_point(alpha = 0.6, size = 1.4) +
+  scale_color_manual(values = c(above = "#b2182b", below = "#2166ac",
+                                within = "grey70")) +
+  coord_equal(xlim = c(0, 1), ylim = c(0, 1)) +
+  labs(
+    title = str_glue("{sample_id} vs. background cohort median"),
+    subtitle = str_glue("{nrow(results)} events tested against ",
+                        "{length(background_runs)} background samples"),
+    x = "Cohort median PSI", y = str_glue("PSI in {sample_id}"),
+    color = "Tukey call"
+  )
+```
+
+### Top outlier events in context
+
+```{r fig-top-events, fig.height=7}
+top_events <- outliers |>
+  slice_head(n = top_n_plot) |>
+  mutate(event_label = str_glue("{gene_name}\n{str_trunc(pos_id, 42)}") |> as.character())
+
+if (nrow(top_events) > 0) {
+  top_background <- background_long |>
+    inner_join(top_events |> select(pos_id, event_label, excess_psi_points),
+               by = "pos_id") |>
+    filter(!is.na(PSI)) |>
+    mutate(event_label = fct_reorder(event_label, excess_psi_points))
+
+  top_points <- top_events |>
+    mutate(event_label = factor(event_label, levels = levels(top_background$event_label)))
+
+  p <- ggplot(top_background, aes(x = PSI, y = event_label)) +
+    geom_boxplot(outlier.shape = NA, color = "grey35", fill = NA, width = 0.6) +
+    geom_point(alpha = 0.25, size = 0.8, color = "grey45",
+               position = position_jitter(height = 0.15, seed = 1)) +
+    geom_segment(data = top_points,
+                 aes(x = tukey_low, xend = tukey_high,
+                     y = event_label, yend = event_label),
+                 color = "grey70", linewidth = 0.4, linetype = "dashed",
+                 inherit.aes = FALSE) +
+    geom_point(data = top_points,
+               aes(x = PSI_sample, y = event_label, color = outlier_direction),
+               size = 3, shape = 18, inherit.aes = FALSE) +
+    scale_color_manual(values = c(above = "#b2182b", below = "#2166ac")) +
+    scale_x_continuous(limits = c(0, 1)) +
+    labs(
+      title = str_glue("Top {nrow(top_events)} outlier events in {sample_id}"),
+      subtitle = "Grey = background cohort (box = quartiles, dashed = Tukey fences); diamond = sample",
+      x = "PSI", y = NULL, color = "Tukey call"
+    ) +
+    theme(axis.text.y = element_text(size = 7))
+
+  print(p)
+} else {
+  cat("No outlier events to plot.\n")
+}
+```
+
+## Files written
+
+```{r outputs}
+tibble(file = c(
+  out_file("outlier_events.tsv"),
+  out_file("gene_summary.tsv"),
+  out_file("all_events.tsv")
+), contents = c(
+  "events outside the Tukey fences, with fences and distances",
+  "one row per gene, counting outlier events",
+  "every tested event with its background statistics and sample PSI"
+)) |>
+  knitr::kable()
+```
+
+## Session info
+
+```{r session}
+sessionInfo()
+```
